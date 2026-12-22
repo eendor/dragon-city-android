@@ -1,0 +1,15 @@
+# Game data and code generated from it are never committed
+/build/
+/vendor/
+/src/swf/
+/src/data/
+/logs/
+*.swf
+*.apk
+# Keys and local settings
+*.jks
+*.keystore
+.env*
+# Static wgpu archives (the shared libraries are used)
+*.a
+__pycache__/
