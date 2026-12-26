@@ -92,6 +92,23 @@ def run_static_code_regressions():
     assert "render_webgpu_set_next_bitmap_version" in gpu, "Missing O(1) versioned bitmap cache path"
     assert "s_dyn_bmp_slots_staging" in gpu, "Missing batched dynamic bitmap slot staging"
 
+    # Android replaces the window on rotation, dialogs and app switches (issue #1:
+    # white screen with sound). Every frame must go through the repairing path.
+    acquire = gpu[gpu.index("static int aot_surface_acquire("):]
+    acquire = acquire[:acquire.index("\n}")]
+    assert "aot_current_window(ctx) != aot_surface_window" in acquire, "Replaced window is not detected"
+    assert "aot_surface_recreate(ctx)" in acquire and "aot_surface_configure(ctx)" in acquire, "Lost surface is not repaired"
+    opening = gpu[gpu.index("void render_webgpu_open_pass("):]
+    opening = opening[:opening.index("\n}")]
+    assert "aot_surface_acquire(ctx, &surf_tex)" in opening, "Frames bypass the surface repair"
+    assert "wgpuTextureRelease(aot_frame_texture)" in gpu, "Frame texture leaks and blocks a new surface"
+    configure = gpu[gpu.index("static int aot_surface_configure("):]
+    configure = configure[:configure.index("\n}")]
+    assert configure.index("wgpuSurfaceGetCapabilities") < configure.index("wgpuSurfaceConfigure("), "Configuring a dead window aborts the app"
+    assert "if (wgpuSurfacePresent(ctx->surface) != WGPUStatus_Success)" in gpu, "Failed present must not abort the app"
+    assert "ANativeWindow_acquire(" in gpu, "Renderer must hold the window it draws to"
+    assert "caps.usages&WGPUTextureUsage_CopySrc" in gpu, "Surface usage must be limited to what the phone supports"
+
     json_c = (DC_ROOT / "runtime" / "src" / "avm2_json.c").read_text(encoding="utf-8", errors="replace")
     assert "avm2_json_stringify_native" in json_c, "Missing native JSON.stringify export"
     m15 = (DC_ROOT / "build" / "recomp_c" / "base" / "RecompiledABC" / "abc0_methods_15.c").read_text(encoding="utf-8", errors="replace")

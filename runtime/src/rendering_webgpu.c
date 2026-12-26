@@ -25,6 +25,9 @@
 #elif !defined(__EMSCRIPTEN__)
 #include <SDL3/SDL.h>
 #include "sdl3webgpu.h"
+#ifdef ANDROID_AOT_RENDER
+#include <android/native_window.h>
+#endif
 #else
 #include <emscripten.h>
 #include <emscripten/html5.h>
@@ -49,6 +52,119 @@ static void bitmap_pool_log(const char* fmt, ...);
 static uint64_t aot_frame_start, aot_acquire_ns, aot_flush_ns, aot_finish_ns;
 static uint64_t aot_submit_ns, aot_present_ns, aot_last_report;
 static unsigned aot_report_frames;
+
+// Window the current surface was made from, and what it was configured with.
+static void* aot_surface_window;
+static WGPUTextureUsage aot_surface_usage = WGPUTextureUsage_RenderAttachment;
+static char aot_gpu_name[96] = "unknown";
+static char aot_first_error[256];
+static unsigned aot_error_count, aot_bad_frames;
+static WGPUTexture aot_frame_texture; // owned from acquire until after present
+
+// Players have no logcat: say on screen what went wrong, once.
+static void aot_report_gpu_failure(SDL_Window* window, const char* what)
+{
+	static int shown = 0;
+	if (shown) return;
+	shown = 1;
+	char msg[640];
+	snprintf(msg, sizeof(msg), "The game cannot draw on this phone.\n\n%s\nGPU: %s\n%s\n\n"
+	         "Please include this text when reporting the problem.",
+	         what, aot_gpu_name, aot_first_error);
+	fprintf(stderr, "[AndroidAOT] graphics failure: %s | %s | %s\n", what, aot_gpu_name, aot_first_error);
+	SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Dragon City Offline", msg, window);
+}
+
+// wgpu-native ABORTS the process when it configures a surface whose window is
+// already gone, or acquires from one that was never configured. So ask first,
+// and never keep an unconfigured surface: NULL means "make a new one".
+static int aot_surface_configure(WebGPURenderContext* ctx)
+{
+	WGPUSurfaceCapabilities caps = WGPU_SURFACE_CAPABILITIES_INIT;
+	int usable = 0;
+	if (wgpuSurfaceGetCapabilities(ctx->surface, ctx->adapter, &caps) == WGPUStatus_Success)
+	{
+		for (size_t i = 0; i < caps.formatCount; i++)
+			if (caps.formats[i] == ctx->surface_format) usable = 1;
+		wgpuSurfaceCapabilitiesFreeMembers(caps);
+	}
+	if (!usable)
+	{
+		wgpuSurfaceRelease(ctx->surface);
+		ctx->surface = NULL;
+		return 0;
+	}
+	WGPUSurfaceConfiguration c = {0};
+	c.device = ctx->device;
+	c.format = ctx->surface_format;
+	c.usage = aot_surface_usage;
+	c.alphaMode = WGPUCompositeAlphaMode_Auto;
+	c.width = ctx->width;
+	c.height = ctx->height;
+	c.presentMode = WGPUPresentMode_Fifo;
+	wgpuSurfaceConfigure(ctx->surface, &c);
+	return 1;
+}
+
+static void* aot_current_window(WebGPURenderContext* ctx)
+{
+	return SDL_GetPointerProperty(SDL_GetWindowProperties(ctx->window),
+	                              SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, NULL);
+}
+
+// SDL drops its reference when the window dies but leaves the address in the
+// property. Hold our own, so the window we (re)use can never be freed memory.
+static void aot_hold_window(void* window)
+{
+	if (window == aot_surface_window) return;
+	if (window != NULL) ANativeWindow_acquire((ANativeWindow*) window);
+	if (aot_surface_window != NULL) ANativeWindow_release((ANativeWindow*) aot_surface_window);
+	aot_surface_window = window;
+}
+
+// Android destroys the window whenever the app is covered, rotated or left, and
+// SDL then hands out a new one. The old surface never works again.
+static int aot_surface_recreate(WebGPURenderContext* ctx)
+{
+	void* window = aot_current_window(ctx);
+	if (window == NULL) return 0;
+	if (ctx->surface != NULL) wgpuSurfaceRelease(ctx->surface);
+	ctx->surface = NULL;
+	aot_hold_window(window);
+	ctx->surface = SDL_GetWGPUSurface(ctx->instance, ctx->window);
+	if (ctx->surface == NULL) return 0;
+	if (!aot_surface_configure(ctx)) return 0;
+	fprintf(stderr, "[AndroidAOT] surface recreated\n");
+	return 1;
+}
+
+static int aot_surface_usable(WGPUSurfaceGetCurrentTextureStatus status)
+{
+	return status == WGPUSurfaceGetCurrentTextureStatus_SuccessOptimal
+	       || status == WGPUSurfaceGetCurrentTextureStatus_SuccessSuboptimal;
+}
+
+// Next image to draw into, repairing the surface when Android replaced it.
+static int aot_surface_acquire(WebGPURenderContext* ctx, WGPUSurfaceTexture* out)
+{
+	memset(out, 0, sizeof(*out));
+	if (ctx->surface == NULL || aot_current_window(ctx) != aot_surface_window)
+		if (!aot_surface_recreate(ctx)) return 0;
+	for (int attempt = 0; ; attempt++)
+	{
+		wgpuSurfaceGetCurrentTexture(ctx->surface, out);
+		if (aot_surface_usable(out->status)) return 1;
+		if (out->texture != NULL) wgpuTextureRelease(out->texture);
+		out->texture = NULL;
+		if (attempt == 1 || out->status == WGPUSurfaceGetCurrentTextureStatus_Timeout) return 0;
+		if (out->status == WGPUSurfaceGetCurrentTextureStatus_Outdated)
+		{
+			if (!aot_surface_configure(ctx)) return 0;
+		}
+		else if (!aot_surface_recreate(ctx))
+			return 0;
+	}
+}
 
 // Per-context, byte-exact transform uploads. Slots not populated through the
 // writer stay UNKNOWN: never merge over them, since they may hold static data.
@@ -914,6 +1030,13 @@ static void on_uncaptured_error(const WGPUDevice* device, WGPUErrorType type,
 		return;
 	}
 #endif
+#ifdef ANDROID_AOT_RENDER
+	if (aot_error_count++ == 0)
+		snprintf(aot_first_error, sizeof(aot_first_error), "Error %d: %.*s", (int)type,
+		         message.data ? (int)(message.length < 200 ? message.length : 200) : 0,
+		         message.data ? message.data : "");
+	if (aot_error_count > 50) return;
+#endif
 	fprintf(stderr, "WebGPU error (type %d): %.*s\n", (int)type,
 		(int)message.length, message.data ? message.data : "");
 }
@@ -1421,10 +1544,14 @@ void render_webgpu_init(SWFAppContext* app_context, WebGPURenderContext* ctx)
 		opts.powerPreference = WGPUPowerPreference_HighPerformance;
 
 		request_adapter_sync(ctx, &opts);
+#ifdef ANDROID_AOT_RENDER
+		if (ctx->adapter == NULL)
+			aot_report_gpu_failure(ctx->window, "No usable Vulkan graphics driver was found.");
+#endif
 		assert(ctx->adapter != NULL); 
 #ifdef ANDROID_AOT_RENDER
     WGPUAdapterInfo ai=WGPU_ADAPTER_INFO_INIT;
-    if(wgpuAdapterGetInfo(ctx->adapter,&ai)==WGPUStatus_Success){fprintf(stderr,"[AndroidAOT] adapter=%.*s backend=%d type=%d\n",(int)ai.device.length,ai.device.data,(int)ai.backendType,(int)ai.adapterType);wgpuAdapterInfoFreeMembers(ai);}
+    if(wgpuAdapterGetInfo(ctx->adapter,&ai)==WGPUStatus_Success){snprintf(aot_gpu_name,sizeof(aot_gpu_name),"%.*s (backend %d)",(int)ai.device.length,ai.device.data,(int)ai.backendType);fprintf(stderr,"[AndroidAOT] adapter=%.*s backend=%d type=%d\n",(int)ai.device.length,ai.device.data,(int)ai.backendType,(int)ai.adapterType);wgpuAdapterInfoFreeMembers(ai);}
 #endif
 		RENDER_INIT_LOG("[render] init: adapter %s", ctx->adapter ? "ok" : "NULL");
 	}
@@ -1470,6 +1597,10 @@ void render_webgpu_init(SWFAppContext* app_context, WebGPURenderContext* ctx)
 		}
 
 		request_device_sync(ctx, &dev_desc);
+#ifdef ANDROID_AOT_RENDER
+		if (ctx->device == NULL)
+			aot_report_gpu_failure(ctx->window, "The graphics driver refused to start.");
+#endif
 		assert(ctx->device != NULL);
 		RENDER_INIT_LOG("[render] init: device %s", ctx->device ? "ok" : "NULL");
 
@@ -1496,7 +1627,9 @@ void render_webgpu_init(SWFAppContext* app_context, WebGPURenderContext* ctx)
     // ANDROID_AOT_SURFACE_FORMAT: select an actual supported surface format.
     WGPUSurfaceCapabilities caps=WGPU_SURFACE_CAPABILITIES_INIT;
     if(wgpuSurfaceGetCapabilities(ctx->surface,ctx->adapter,&caps)==WGPUStatus_Success){
-        if(caps.formatCount){ctx->surface_format=caps.formats[0];for(size_t i=0;i<caps.formatCount;i++)if(caps.formats[i]==WGPUTextureFormat_BGRA8Unorm)ctx->surface_format=caps.formats[i];}
+        if(caps.formatCount){ctx->surface_format=caps.formats[0];for(size_t i=0;i<caps.formatCount;i++)if(caps.formats[i]==WGPUTextureFormat_BGRA8Unorm||(caps.formats[i]==WGPUTextureFormat_RGBA8Unorm&&ctx->surface_format!=WGPUTextureFormat_BGRA8Unorm))ctx->surface_format=caps.formats[i];}
+        // CopySrc (backdrop for complex blend modes) is optional on Android.
+        aot_surface_usage|=caps.usages&WGPUTextureUsage_CopySrc;
         wgpuSurfaceCapabilitiesFreeMembers(caps);
     }
     int ww=0,wh=0;SDL_GetWindowSizeInPixels(ctx->window,&ww,&wh);
@@ -1542,6 +1675,10 @@ void render_webgpu_init(SWFAppContext* app_context, WebGPURenderContext* ctx)
 		assert(ctx->readback_buffer != NULL);
 	}
 #else
+#ifdef ANDROID_AOT_RENDER
+	aot_hold_window(aot_current_window(ctx));
+	aot_surface_configure(ctx);
+#else
 	WGPUSurfaceConfiguration surf_config = {0};
 	surf_config.device = ctx->device;
 	surf_config.format = ctx->surface_format;
@@ -1552,6 +1689,7 @@ void render_webgpu_init(SWFAppContext* app_context, WebGPURenderContext* ctx)
 	surf_config.height = ctx->height;
 	surf_config.presentMode = WGPUPresentMode_Fifo;
 	wgpuSurfaceConfigure(ctx->surface, &surf_config);
+#endif
 	RENDER_INIT_LOG("[render] init: surface configured %dx%d", ctx->width, ctx->height);
 #endif
 
@@ -3975,7 +4113,19 @@ void render_webgpu_open_pass(WebGPURenderContext* ctx)
 #ifdef ANDROID_AOT_RENDER
         uint64_t aot_t0 = SDL_GetTicksNS();
 #endif
+#ifdef ANDROID_AOT_RENDER
+		const unsigned errors_before = aot_error_count;
+		static unsigned errors_last_frame;
+		const int acquired = aot_surface_acquire(ctx, &surf_tex);
+		// Three seconds without a clean frame: tell the player why.
+		if (acquired && errors_before == errors_last_frame) aot_bad_frames = 0;
+		else if (++aot_bad_frames == 90)
+			aot_report_gpu_failure(ctx->window, acquired ? "Every frame is rejected by the graphics driver."
+			                                             : "The screen surface is not available.");
+		errors_last_frame = aot_error_count;
+#else
         wgpuSurfaceGetCurrentTexture(ctx->surface, &surf_tex);
+#endif
 #ifdef ANDROID_AOT_RENDER
         aot_frame_start=SDL_GetTicksNS();
         aot_acquire_ns+=aot_frame_start-aot_t0;
@@ -3983,12 +4133,19 @@ void render_webgpu_open_pass(WebGPURenderContext* ctx)
 		if (surf_tex.status != WGPUSurfaceGetCurrentTextureStatus_SuccessOptimal &&
 		    surf_tex.status != WGPUSurfaceGetCurrentTextureStatus_SuccessSuboptimal)
 		{
-			fprintf(stderr, "Failed to get surface texture\n");
+#ifdef ANDROID_AOT_RENDER
+			if (aot_bad_frames <= 3)
+#endif
+			fprintf(stderr, "Failed to get surface texture (status %d)\n", (int)surf_tex.status);
 			return;
 		}
 
 		ctx->surface_view = wgpuTextureCreateView(surf_tex.texture, NULL);
 		ctx->main_color_texture = surf_tex.texture;
+#ifdef ANDROID_AOT_RENDER
+		aot_frame_texture = surf_tex.texture;
+		if (!(aot_surface_usage & WGPUTextureUsage_CopySrc)) ctx->main_color_texture = NULL;
+#endif
 	}
 #endif
 
@@ -5992,7 +6149,17 @@ void render_webgpu_close_pass(WebGPURenderContext* ctx)
 #ifdef OFFSCREEN_RENDER
 	// Headless: no surface to present
 #elif !defined(__EMSCRIPTEN__)
+#ifdef ANDROID_AOT_RENDER
+    if (wgpuSurfacePresent(ctx->surface) != WGPUStatus_Success)
+    {
+        // The frame is already gone; releasing it as unpresented would abort.
+        aot_frame_texture = NULL;
+        wgpuSurfaceRelease(ctx->surface);
+        ctx->surface = NULL;
+    }
+#else
     wgpuSurfacePresent(ctx->surface);
+#endif
 #ifdef ANDROID_AOT_RENDER
     uint64_t aot_t4=SDL_GetTicksNS();
     aot_present_ns+=aot_t4-aot_t3;
@@ -6035,6 +6202,11 @@ void render_webgpu_close_pass(WebGPURenderContext* ctx)
 	// per-frame swapchain view is created/released each frame.
 	if (ctx->surface_view && ctx->surface_view != ctx->browser_capture_view)
 		wgpuTextureViewRelease(ctx->surface_view);
+#endif
+#ifdef ANDROID_AOT_RENDER
+	if (aot_frame_texture != NULL) wgpuTextureRelease(aot_frame_texture);
+	aot_frame_texture = NULL;
+	ctx->main_color_texture = NULL;
 #endif
 
 	ctx->render_pass = NULL;

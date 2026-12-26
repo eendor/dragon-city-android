@@ -49,8 +49,8 @@ def main():
     manifest = build / "AndroidManifest.xml"
     manifest.write_text('''<manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="org.preservation.dragoncity.offline"
-    android:versionCode="1"
-    android:versionName="0.6.7c-offline">
+    android:versionCode="2"
+    android:versionName="1.0.1">
     <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="35"/>
     <uses-feature android:name="android.hardware.vulkan.level" android:required="true" android:version="1"/>
     <application
