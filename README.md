@@ -20,7 +20,7 @@ Known limitations:
 
 - Dragons use one still picture per growth stage instead of their original animations.
 - Combat effects play at 15 pictures per second.
-- One report of a white screen with sound ([#1](https://github.com/eendor/dragon-city-android/issues/1)). v1.0.1 fixes a likely cause, not yet confirmed on that phone.
+- White screen with sound on some Adreno phones ([#1](https://github.com/eendor/dragon-city-android/issues/1)). v1.0.1 did not fix it. v1.0.2 avoids two known Adreno driver bugs, not yet confirmed on those phones. See [GPU debugging](docs/gpu-debugging.md).
 - Earlier builds aborted while being swiped away from recent apps. This has not been investigated yet.
 
 [Report a problem](https://github.com/eendor/dragon-city-android/issues/new) with your phone model, Android version and what you were doing.

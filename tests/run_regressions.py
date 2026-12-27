@@ -109,6 +109,19 @@ def run_static_code_regressions():
     assert "ANativeWindow_acquire(" in gpu, "Renderer must hold the window it draws to"
     assert "caps.usages&WGPUTextureUsage_CopySrc" in gpu, "Surface usage must be limited to what the phone supports"
 
+    # Issue #1, Adreno: no struct passed by value in the main shaders, no
+    # driver-reported buffer lengths on Qualcomm, and enough logging to tell
+    # "the game draws nothing" from "the GPU loses the draws".
+    shaders = gpu[gpu.index("static const char* vertex_wgsl"):gpu.index("static const char* compute_wgsl")]
+    assert "shade_main(style_type: u32, style_id: u32, args: vec4f, cxform_id: u32)" in shaders, "Fragment helper must take scalars"
+    assert "shade_main(in)" not in shaders, "Struct passed by value breaks Adreno"
+    assert "let transform = transforms[transform_id];" not in shaders, "Load transforms by column"
+    assert "aot_gpu_unclamped = vendor_id == 0x5143u" in gpu, "Qualcomm must skip length-based index clamps"
+    assert "wgpuDeviceCreateShaderModuleTrusted(device, &desc," in gpu, "Unclamped shader path is missing"
+    init = gpu[gpu.index("void render_webgpu_init("):]
+    assert init.index("aot_choose_gpu_mode(ai.vendorID)") < init.index("create_pipelines(ctx);"), "GPU mode chosen too late"
+    assert "scene draws=%u onscreen=%u" in gpu, "Scene diagnostics are missing"
+
     json_c = (DC_ROOT / "runtime" / "src" / "avm2_json.c").read_text(encoding="utf-8", errors="replace")
     assert "avm2_json_stringify_native" in json_c, "Missing native JSON.stringify export"
     m15 = (DC_ROOT / "build" / "recomp_c" / "base" / "RecompiledABC" / "abc0_methods_15.c").read_text(encoding="utf-8", errors="replace")

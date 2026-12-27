@@ -27,6 +27,8 @@
 #include "sdl3webgpu.h"
 #ifdef ANDROID_AOT_RENDER
 #include <android/native_window.h>
+#include <webgpu/wgpu.h>
+#include <sys/system_properties.h>
 #endif
 #else
 #include <emscripten.h>
@@ -59,6 +61,28 @@ static WGPUTextureUsage aot_surface_usage = WGPUTextureUsage_RenderAttachment;
 static char aot_gpu_name[96] = "unknown";
 static char aot_first_error[256];
 static unsigned aot_error_count, aot_bad_frames;
+static int aot_gpu_unclamped, aot_gpu_flat;
+
+// `adb shell setprop debug.dragoncity.gpu checked|unclamped|flat` before launch
+// overrides the choice made from the GPU vendor (see docs/gpu-debugging.md).
+static void aot_choose_gpu_mode(u32 vendor_id)
+{
+	char mode[PROP_VALUE_MAX] = "";
+	__system_property_get("debug.dragoncity.gpu", mode);
+	aot_gpu_unclamped = vendor_id == 0x5143u; // Qualcomm
+	if (strcmp(mode, "checked") == 0) aot_gpu_unclamped = 0;
+	if (strcmp(mode, "unclamped") == 0) aot_gpu_unclamped = 1;
+	aot_gpu_flat = strcmp(mode, "flat") == 0;
+	fprintf(stderr, "[AndroidAOT] gpu mode: %s%s\n",
+	        aot_gpu_unclamped ? "unclamped" : "checked", aot_gpu_flat ? " flat" : "");
+}
+
+// One frame per report: does the game submit shapes, and do they land on screen?
+static int aot_sample_frame = 1;
+static unsigned aot_draws, aot_draws_visible, aot_draw_verts, aot_draw_kinds[3];
+static u32 aot_max_transform, aot_max_cxform;
+static void aot_sample_draw(const WebGPURenderContext* ctx, size_t offset, size_t count,
+                            u32 transform_id, u32 cxform_id);
 static WGPUTexture aot_frame_texture; // owned from acquire until after present
 
 // Players have no logcat: say on screen what went wrong, once.
@@ -233,6 +257,42 @@ static void aot_rows_flush(WebGPURenderContext* ctx, AotTransformRows* rows,
 	}
 	rows->lo = rows->count;
 	rows->hi = 0;
+}
+
+static void aot_sample_draw(const WebGPURenderContext* ctx, size_t offset, size_t count,
+                            u32 transform_id, u32 cxform_id)
+{
+	aot_draws++;
+	aot_draw_verts += (unsigned)count;
+	if (transform_id > aot_max_transform) aot_max_transform = transform_id;
+	if (cxform_id > aot_max_cxform) aot_max_cxform = cxform_id;
+	const u32* v = NULL;
+	if (offset >= ctx->dynamic_vertex_base) {
+		if (ctx->dyn_vtx_staging) v = ctx->dyn_vtx_staging + (offset - ctx->dynamic_vertex_base) * 4;
+	} else if (ctx->shape_data) v = (const u32*)ctx->shape_data + offset * 4;
+	if (v == NULL) return;
+	const u32 kind = (v[2] & 0xF0u) >> 4;
+	aot_draw_kinds[kind == 0 ? 0 : kind == 1 ? 1 : 2]++;
+	const AotTransformRows* rows = &ctx->aot_transform_rows;
+	const float* m = NULL;
+	if (transform_id < rows->count && rows->state[transform_id] != AOT_ROW_UNKNOWN)
+		m = rows->data + (size_t)transform_id * 16;
+	else if (ctx->transform_data && ((size_t)transform_id + 1) * 16 * sizeof(float) <= ctx->transform_data_size)
+		m = (const float*)ctx->transform_data + (size_t)transform_id * 16;
+	if (m == NULL) return;
+	const float* s = ctx->stage_to_ndc;
+	float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;
+	for (size_t i = 0; i < count && i < 64; i++) {
+		float x, y;
+		memcpy(&x, v + i * 4, 4); memcpy(&y, v + i * 4 + 1, 4);
+		const float tx = m[0] * x + m[4] * y + m[12], ty = m[1] * x + m[5] * y + m[13];
+		const float nx = s[0] * tx + s[4] * ty + s[12], ny = s[1] * tx + s[5] * ty + s[13];
+		if (nx < x0) x0 = nx;
+		if (nx > x1) x1 = nx;
+		if (ny < y0) y0 = ny;
+		if (ny > y1) y1 = ny;
+	}
+	if (x1 > -1.0f && x0 < 1.0f && y1 > -1.0f && y0 < 1.0f && x1 > x0 && y1 > y0) aot_draws_visible++;
 }
 #endif
 
@@ -455,7 +515,7 @@ static const char* vertex_wgsl =
 "  var out: VertexOutput;\n"
 "  let transform_id = instance_id & 0xFFFFu;\n"
 "  let cxform_id = instance_id >> 16u;\n"
-"  let transform = transforms[transform_id];\n"
+"  let transform = mat4x4f(transforms[transform_id][0], transforms[transform_id][1], transforms[transform_id][2], transforms[transform_id][3]);\n"
 "  " LOWQ_POS_DECL " pos = vec4f(in.position, 0.0, 1.0);\n"
 "  let spread_mode = (in.style.x >> 8u) & 0x3u;\n"
 "  let is_linear_rgb = (in.style.x >> 10u) & 0x1u;\n"
@@ -788,7 +848,9 @@ LOWQ_GRADIENT_LOOKUP
 "  return c;\n"
 "}\n"
 "\n"
-"fn shade_main(in: FragmentInput) -> vec4f {\n"
+// Scalars, not the FragmentInput struct: Adreno's Vulkan compiler misreads
+// structs passed by value (gfx-rs/wgpu#10621, seen on Adreno 650).
+"fn shade_main(style_type: u32, style_id: u32, args: vec4f, cxform_id: u32) -> vec4f {\n"
 "  // Compute ONLY the texture sample the fill type actually needs, so a solid-colour\n"
 "  // fragment does zero texture ops (the common case for fill-heavy/high-overdraw\n"
 "  // content). Two WGSL facts make this legal inside non-uniform branches:\n"
@@ -802,39 +864,39 @@ LOWQ_GRADIENT_LOOKUP
 "  // Gradients are packed one ramp per ROW of a 256xN 2D texture (not array layers —\n"
 "  // avoids the 256 maxTextureArrayLayers cap on some adapters); the row is selected\n"
 "  // with textureLoad (exact, no V-filter bleed); see sample_gradient.\n"
-"  let is_gradient = (in.v_style_type & 0xF0u) == 0x10u;\n"
+"  let is_gradient = (style_type & 0xF0u) == 0x10u;\n"
 // Low byte = SWF fill type; bit 8 = clamp-to-content flag (bitmap fills only).
-"  let ftype = in.v_style_type & 0xFFu;\n"
+"  let ftype = style_type & 0xFFu;\n"
 "  var color: vec4f;\n"
 "  if (ftype == 0x00u) {\n"
-"    color = in.v_args;\n"
+"    color = args;\n"
 "  } else if (ftype == 0x10u) {\n"
-"    color = sample_gradient(linear_t(in.v_args), i32(in.v_style_id));\n"
+"    color = sample_gradient(linear_t(args), i32(style_id));\n"
 "  } else if (ftype == 0x12u) {\n"
-"    color = sample_gradient(radial_t(in.v_args), i32(in.v_style_id));\n"
+"    color = sample_gradient(radial_t(args), i32(style_id));\n"
 "  } else if (ftype == 0x13u) {\n"
-"    color = sample_gradient(focal_radial_t(in.v_args), i32(in.v_style_id));\n"
+"    color = sample_gradient(focal_radial_t(args), i32(style_id));\n"
 "  } else if (ftype == 0x40u || ftype == 0x42u) {\n"
-"    let bm_ratio = max(in.v_args.zw, vec2f(0.001));\n"
+"    let bm_ratio = max(args.zw, vec2f(0.001));\n"
 "    if (ftype == 0x42u) {\n"
-"      color = bitmap_nearest_repeat(in.v_style_id >> 16u, in.v_args.xy, bm_ratio, i32(in.v_style_id & 0xFFFFu));\n"
+"      color = bitmap_nearest_repeat(style_id >> 16u, args.xy, bm_ratio, i32(style_id & 0xFFFFu));\n"
 "    } else {\n"
-"      let uv = fract(in.v_args.xy) * bm_ratio;\n"
-"      color = sample_bitmap(in.v_style_id >> 16u, uv, i32(in.v_style_id & 0xFFFFu), true);\n"
+"      let uv = fract(args.xy) * bm_ratio;\n"
+"      color = sample_bitmap(style_id >> 16u, uv, i32(style_id & 0xFFFFu), true);\n"
 "    }\n"
 "  } else if (ftype == 0x41u || ftype == 0x43u) {\n"
-"    var uv = in.v_args.xy;\n"
-"    if ((in.v_style_type & 0x100u) != 0u) { uv = clamp(uv, vec2f(0.0), in.v_args.zw); }\n"
+"    var uv = args.xy;\n"
+"    if ((style_type & 0x100u) != 0u) { uv = clamp(uv, vec2f(0.0), args.zw); }\n"
 "    if (ftype == 0x43u) {\n"
-"      color = bitmap_nearest_clamp(in.v_style_id >> 16u, uv, i32(in.v_style_id & 0xFFFFu));\n"
+"      color = bitmap_nearest_clamp(style_id >> 16u, uv, i32(style_id & 0xFFFFu));\n"
 "    } else {\n"
-"      color = sample_bitmap(in.v_style_id >> 16u, uv, i32(in.v_style_id & 0xFFFFu), true);\n"
+"      color = sample_bitmap(style_id >> 16u, uv, i32(style_id & 0xFFFFu), true);\n"
 "    }\n"
 "  } else {\n"
 "    color = vec4f(0.0);\n"
 "  }\n"
 "  // LinearRGB gradients: ramp stored in linear space, convert to sRGB\n"
-"  if (is_gradient && (u32(in.v_args.w + 0.5) & 4u) != 0u) {\n"
+"  if (is_gradient && (u32(args.w + 0.5) & 4u) != 0u) {\n"
 "    color = apply_linear_to_srgb(color);\n"
 "  }\n"
 "  // Ruffle's bitmap shader (render/wgpu/shaders/bitmap.wgsl) guards the whole\n"
@@ -844,21 +906,44 @@ LOWQ_GRADIENT_LOOKUP
 "  // the bitmap-only test here. s17 P3: cab_mask_transform's masker is a bitmap\n"
 "  // whose last column is alpha 0 under a ColorTransform with alphaOffset 64 —\n"
 "  // without the guard that column masked at 25 percent instead of 0.\n"
-"  if ((in.v_style_type & 0xF0u) == 0x40u && color.a <= 0.0) { return color; }\n"
-"  return apply_cxform(color, in.v_cxform_id);\n"
+"  if ((style_type & 0xF0u) == 0x40u && color.a <= 0.0) { return color; }\n"
+"  return apply_cxform(color, cxform_id);\n"
 "}\n"
 "\n"
 "@fragment\n"
-"fn fs_main(in: FragmentInput) -> @location(0) vec4f { return shade_main(in); }\n"
+"fn fs_main(in: FragmentInput) -> @location(0) vec4f { return shade_main(in.v_style_type, in.v_style_id, in.v_args, in.v_cxform_id); }\n"
 "\n"
 // s25 layer groups: ruffle's alpha/erase blend shaders (render/wgpu/shaders/blend/{alpha,erase}.wgsl) `discard` where the
 // child's (8-bit) layer alpha is 0, leaving the group untouched there.
 "@fragment\n"
 "fn fs_alpha_layer(in: FragmentInput) -> @location(0) vec4f {\n"
-"  let c = shade_main(in);\n"
+"  let c = shade_main(in.v_style_type, in.v_style_id, in.v_args, in.v_cxform_id);\n"
 "  if (c.a * 255.0 < 0.5) { discard; }\n"
 "  return c;\n"
 "}\n";
+
+#ifdef ANDROID_AOT_RENDER
+// debug.dragoncity.gpu=flat: every shape in one opaque colour per fill type, with
+// no textures and no storage reads in the fragment stage. Shapes visible here but
+// not normally = the fragment stage is at fault; still blank = the vertex stage.
+static const char* flat_fragment_wgsl =
+"struct FragmentInput {\n"
+"  @location(0) @interpolate(flat) v_style_type: u32,\n"
+"  @location(1) @interpolate(flat) v_style_id: u32,\n"
+"  @location(2) v_args: vec4f,\n"
+"  @location(3) @interpolate(flat) v_cxform_id: u32,\n"
+"};\n"
+"fn flat_colour(style_type: u32) -> vec4f {\n"
+"  let kind = style_type & 0xF0u;\n"
+"  if (kind == 0x00u) { return vec4f(1.0, 0.0, 0.0, 1.0); }\n"
+"  if (kind == 0x10u) { return vec4f(0.0, 0.6, 0.0, 1.0); }\n"
+"  return vec4f(0.0, 0.0, 1.0, 1.0);\n"
+"}\n"
+"@fragment\n"
+"fn fs_main(in: FragmentInput) -> @location(0) vec4f { return flat_colour(in.v_style_type); }\n"
+"@fragment\n"
+"fn fs_alpha_layer(in: FragmentInput) -> @location(0) vec4f { return flat_colour(in.v_style_type); }\n";
+#endif
 
 static const char* compute_wgsl =
 "@group(0) @binding(0) var<storage, read> gradmats: array<mat4x4f>;\n"
@@ -941,6 +1026,15 @@ static WGPUShaderModule create_shader(WGPUDevice device, const char* wgsl,
 	desc.label = WGPU_LABEL(label);
 	desc.nextInChain = (const WGPUChainedStruct*)&wgsl_src;
 
+#ifdef ANDROID_AOT_RENDER
+	// Without robustBufferAccess2, wgpu clamps every storage index with
+	// OpArrayLength, which Qualcomm drivers can answer wrongly: all draws then
+	// read slot 0. Our shaders are fixed and Vulkan's own robustBufferAccess
+	// stays on, so leave that clamp out there. Loop bounding is kept.
+	if (aot_gpu_unclamped)
+		return wgpuDeviceCreateShaderModuleTrusted(device, &desc,
+			WGPUShaderRuntimeChecks_ForceLoopBounding);
+#endif
 	return wgpuDeviceCreateShaderModule(device, &desc);
 }
 
@@ -1551,7 +1645,7 @@ void render_webgpu_init(SWFAppContext* app_context, WebGPURenderContext* ctx)
 		assert(ctx->adapter != NULL); 
 #ifdef ANDROID_AOT_RENDER
     WGPUAdapterInfo ai=WGPU_ADAPTER_INFO_INIT;
-    if(wgpuAdapterGetInfo(ctx->adapter,&ai)==WGPUStatus_Success){snprintf(aot_gpu_name,sizeof(aot_gpu_name),"%.*s (backend %d)",(int)ai.device.length,ai.device.data,(int)ai.backendType);fprintf(stderr,"[AndroidAOT] adapter=%.*s backend=%d type=%d\n",(int)ai.device.length,ai.device.data,(int)ai.backendType,(int)ai.adapterType);wgpuAdapterInfoFreeMembers(ai);}
+    if(wgpuAdapterGetInfo(ctx->adapter,&ai)==WGPUStatus_Success){snprintf(aot_gpu_name,sizeof(aot_gpu_name),"%.*s (backend %d)",(int)ai.device.length,ai.device.data,(int)ai.backendType);fprintf(stderr,"[AndroidAOT] adapter=%.*s backend=%d type=%d vendor=%x device=%x driver=%.*s\n",(int)ai.device.length,ai.device.data,(int)ai.backendType,(int)ai.adapterType,ai.vendorID,ai.deviceID,(int)ai.description.length,ai.description.data?ai.description.data:"");aot_choose_gpu_mode(ai.vendorID);wgpuAdapterInfoFreeMembers(ai);}
 #endif
 		RENDER_INIT_LOG("[render] init: adapter %s", ctx->adapter ? "ok" : "NULL");
 	}
@@ -3345,7 +3439,11 @@ static void create_pipelines(WebGPURenderContext* ctx)
 
 	// --- Create shader modules ---
 	WGPUShaderModule vs_module = create_shader(ctx->device, vertex_wgsl, "vertex_shader");
-	WGPUShaderModule fs_module = create_shader(ctx->device, fragment_wgsl, "fragment_shader");
+	WGPUShaderModule fs_module = create_shader(ctx->device,
+#ifdef ANDROID_AOT_RENDER
+		aot_gpu_flat ? flat_fragment_wgsl :
+#endif
+		fragment_wgsl, "fragment_shader");
 
 	// --- Render pipeline ---
 	WGPUVertexAttribute attrs[2] = {0};
@@ -5047,6 +5145,9 @@ void render_webgpu_draw_shape(WebGPURenderContext* ctx, size_t offset,
 	// This avoids uniform buffer writes between draw calls, which don't take
 	// effect until the next queue submit.
 	u32 packed_id = transform_id | (cxform_id << 16);
+#ifdef ANDROID_AOT_RENDER
+	if (aot_sample_frame) aot_sample_draw(ctx, offset, num_verts, transform_id, cxform_id);
+#endif
 	wgpuRenderPassEncoderDraw(ctx->render_pass, (u32)num_verts, 1, first_vertex, packed_id);
 }
 
@@ -6164,12 +6265,19 @@ void render_webgpu_close_pass(WebGPURenderContext* ctx)
     uint64_t aot_t4=SDL_GetTicksNS();
     aot_present_ns+=aot_t4-aot_t3;
     ++aot_report_frames;
+    aot_sample_frame=0; // only the first frame of each period is sampled
     if (aot_last_report == 0) aot_last_report=aot_t4;
     if (aot_t4-aot_last_report>=1000000000ULL) {
         const double ms=1.0e-6/aot_report_frames;
         fprintf(stderr,"[AndroidAOT] GPU phase ms acquire=%.2f record=%.2f finish=%.2f submit=%.2f present=%.2f samples=%u\n",
             aot_acquire_ns*ms,aot_flush_ns*ms,aot_finish_ns*ms,aot_submit_ns*ms,aot_present_ns*ms,aot_report_frames);
         aot_acquire_ns=aot_flush_ns=aot_finish_ns=aot_submit_ns=aot_present_ns=0;
+        fprintf(stderr,"[AndroidAOT] scene draws=%u onscreen=%u verts=%u solid=%u gradient=%u bitmap=%u max_transform=%u max_cxform=%u gpu_errors=%u %s\n",
+            aot_draws,aot_draws_visible,aot_draw_verts,aot_draw_kinds[0],aot_draw_kinds[1],aot_draw_kinds[2],aot_max_transform,aot_max_cxform,aot_error_count,aot_first_error);
+        aot_draws=aot_draws_visible=aot_draw_verts=0;
+        aot_draw_kinds[0]=aot_draw_kinds[1]=aot_draw_kinds[2]=0;
+        aot_max_transform=aot_max_cxform=0;
+        aot_sample_frame=2;
         aot_last_report=aot_t4;
         aot_report_frames=0;
     }
