@@ -29,9 +29,10 @@ adb shell setprop debug.dragoncity.gpu flat
 
 | Mode | Effect |
 |---|---|
-| `unclamped` | No length-based index checks in the shaders. Default on Qualcomm GPUs. |
-| `checked` | Index checks on. Default on all other GPUs. |
-| `flat` | Solid colours: red = plain shapes, green = gradients, blue = pictures. |
+| `compat` | Positions, colours and texture coordinates are worked out on the CPU and each draw uses one texture. Default on Qualcomm GPUs. |
+| `unclamped` | The normal shaders without length-based index checks. |
+| `checked` | The normal shaders with index checks. Default on all other GPUs. |
+| `flat` | The default mode in solid colours: red = plain shapes, green = gradients, blue = pictures. |
 
 With `flat`, coloured shapes mean the fragment stage or textures are at fault. A blank screen
 means the vertex stage is.

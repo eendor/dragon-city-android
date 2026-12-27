@@ -81,6 +81,26 @@ def run_clip_regressions():
             raise RuntimeError(f"clip test failed (rc={r.returncode}) {r.stderr}")
 
 
+def run_vertex_regressions():
+    print("[1c/3] Checking the CPU vertex path against the GPU shader's rules...", flush=True)
+    cc = find_host_compiler()
+    inc = DC_ROOT / "runtime" / "src"
+    with tempfile.TemporaryDirectory(prefix="dc_vertex_") as td:
+        exe = pathlib.Path(td) / "test_vertex_expand.exe"
+        src = str(TESTS / "test_vertex_expand.c")
+        if pathlib.Path(cc).stem.lower() == "cl":
+            cmd = [cc, "/nologo", "/std:c17", f"/I{inc}", src, f"/Fe:{exe}"]
+        else:
+            cmd = [cc, "-std=c17", "-Wall", "-Wextra", "-O2", f"-I{inc}", src, "-lm", "-o", str(exe)]
+        r = subprocess.run(cmd, cwd=td, capture_output=True, text=True)
+        if r.returncode != 0:
+            raise RuntimeError(f"vertex test compile failed:\n{r.stdout}{r.stderr}")
+        r = subprocess.run([str(exe)], capture_output=True, text=True)
+        print(r.stdout.strip())
+        if r.returncode != 0:
+            raise RuntimeError(f"vertex test failed (rc={r.returncode})")
+
+
 def run_static_code_regressions():
     print("[2/3] Running static source regression checks...", flush=True)
     gpu = (DC_ROOT / "runtime" / "src" / "rendering_webgpu.c").read_text(encoding="utf-8", errors="replace")
@@ -116,7 +136,13 @@ def run_static_code_regressions():
     assert "shade_main(style_type: u32, style_id: u32, args: vec4f, cxform_id: u32)" in shaders, "Fragment helper must take scalars"
     assert "shade_main(in)" not in shaders, "Struct passed by value breaks Adreno"
     assert "let transform = transforms[transform_id];" not in shaders, "Load transforms by column"
-    assert "aot_gpu_unclamped = vendor_id == 0x5143u" in gpu, "Qualcomm must skip length-based index clamps"
+    assert "aot_gpu_unclamped = aot_gpu_compat = vendor_id == 0x5143u" in gpu, "Qualcomm must use the CPU vertex path"
+    compat = gpu[gpu.index("static const char* compat_vertex_wgsl"):gpu.index("static char* aot_compat_fragment_source")]
+    assert "storage" not in compat and "instance_index" not in compat, "Adreno shaders must not use tables or instance numbers"
+    assert compat.count("texture_2d_array") == 1, "Adreno draws must use one texture array"
+    assert "0, ctx->vertex_buffer,\n\t\t                                     0, wgpuBufferGetSize" not in gpu.replace("\r\n", "\n"), "A pass binds the wrong vertex buffer in compat mode"
+    closing = gpu[gpu.index("void render_webgpu_close_pass("):]
+    assert closing.index("aot_compat_flush(ctx)") < closing.index("wgpuQueueSubmit("), "Vertices must be uploaded before the submit"
     assert "wgpuDeviceCreateShaderModuleTrusted(device, &desc," in gpu, "Unclamped shader path is missing"
     init = gpu[gpu.index("void render_webgpu_init("):]
     assert init.index("aot_choose_gpu_mode(ai.vendorID)") < init.index("create_pipelines(ctx);"), "GPU mode chosen too late"
@@ -253,6 +279,7 @@ def run_apk_regressions():
 if __name__ == "__main__":
     run_c_backend_regressions()
     run_clip_regressions()
+    run_vertex_regressions()
     run_static_code_regressions()
     run_apk_regressions()
     print("ALL DRAGON CITY REGRESSION SUITES PASSED")

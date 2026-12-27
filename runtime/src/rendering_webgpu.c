@@ -29,6 +29,7 @@
 #include <android/native_window.h>
 #include <webgpu/wgpu.h>
 #include <sys/system_properties.h>
+#include "aot_vertex.h"
 #endif
 #else
 #include <emscripten.h>
@@ -62,18 +63,20 @@ static char aot_gpu_name[96] = "unknown";
 static char aot_first_error[256];
 static unsigned aot_error_count, aot_bad_frames;
 static int aot_gpu_unclamped, aot_gpu_flat;
+static int aot_gpu_compat; // vertices worked out on the CPU, one texture per draw
 
-// `adb shell setprop debug.dragoncity.gpu checked|unclamped|flat` before launch
+// `adb shell setprop debug.dragoncity.gpu compat|checked|unclamped|flat` before launch
 // overrides the choice made from the GPU vendor (see docs/gpu-debugging.md).
 static void aot_choose_gpu_mode(u32 vendor_id)
 {
 	char mode[PROP_VALUE_MAX] = "";
 	__system_property_get("debug.dragoncity.gpu", mode);
-	aot_gpu_unclamped = vendor_id == 0x5143u; // Qualcomm
-	if (strcmp(mode, "checked") == 0) aot_gpu_unclamped = 0;
-	if (strcmp(mode, "unclamped") == 0) aot_gpu_unclamped = 1;
+	aot_gpu_unclamped = aot_gpu_compat = vendor_id == 0x5143u; // Qualcomm
+	if (strcmp(mode, "checked") == 0) aot_gpu_unclamped = aot_gpu_compat = 0;
+	if (strcmp(mode, "unclamped") == 0) { aot_gpu_unclamped = 1; aot_gpu_compat = 0; }
+	if (strcmp(mode, "compat") == 0) aot_gpu_compat = 1;
 	aot_gpu_flat = strcmp(mode, "flat") == 0;
-	fprintf(stderr, "[AndroidAOT] gpu mode: %s%s\n",
+	fprintf(stderr, "[AndroidAOT] gpu mode: %s%s%s\n", aot_gpu_compat ? "compat " : "",
 	        aot_gpu_unclamped ? "unclamped" : "checked", aot_gpu_flat ? " flat" : "");
 }
 
@@ -257,6 +260,70 @@ static void aot_rows_flush(WebGPURenderContext* ctx, AotTransformRows* rows,
 	}
 	rows->lo = rows->count;
 	rows->hi = 0;
+}
+
+// Current value of a slot: what was written, else the movie's own table.
+static const float* aot_row(const AotTransformRows* rows, u32 id, const float* table,
+                            size_t table_bytes, const float* fallback)
+{
+	if (id < rows->count && rows->state[id] != AOT_ROW_UNKNOWN)
+		return rows->data + (size_t)id * rows->width;
+	if (table != NULL && ((size_t)id + 1) * rows->width * sizeof(float) <= table_bytes)
+		return table + (size_t)id * rows->width;
+	return fallback;
+}
+
+#define AOT_COMPAT_VERTICES 524288u
+typedef struct AotCompatDraw
+{
+	size_t src;
+	u32 dst, count, transform_id, cxform_id;
+	float stage[16];
+} AotCompatDraw;
+
+static struct
+{
+	WGPUBuffer buffer;
+	AotVertex* vertices;
+	u32 used;
+	AotCompatDraw* draws;
+	u32 draw_count, draw_cap;
+	float* inv;      // CPU copy of inv_mat_buffer
+	u32 inv_count;
+	u32* slots;      // CPU copy of bitmap_sizes_buffer
+	u32 slot_count;
+	float stage[16], stage_pad[16];
+	WGPUBindGroup pool_bg[BITMAP_POOL_COUNT];
+} aot_compat;
+
+static void aot_compat_note_inv(u32 id, const float* m, size_t count)
+{
+	if (aot_compat.inv && (size_t)id + count <= aot_compat.inv_count)
+		memcpy(aot_compat.inv + (size_t)id * 16, m, count * 16 * sizeof(float));
+}
+
+static void aot_compat_note_slot(u32 slot, const u32* e, size_t count)
+{
+	if (aot_compat.slots && (size_t)slot + count <= aot_compat.slot_count)
+		memcpy(aot_compat.slots + (size_t)slot * 8, e, count * 8 * sizeof(u32));
+}
+
+static void aot_compat_release(void)
+{
+	if (aot_compat.buffer) wgpuBufferRelease(aot_compat.buffer);
+	for (u32 i = 0; i < BITMAP_POOL_COUNT; i++)
+		if (aot_compat.pool_bg[i]) wgpuBindGroupRelease(aot_compat.pool_bg[i]);
+	free(aot_compat.vertices);
+	free(aot_compat.draws);
+	free(aot_compat.inv);
+	free(aot_compat.slots);
+	memset(&aot_compat, 0, sizeof(aot_compat));
+}
+
+// The buffer the scene pipelines read their vertices from.
+static WGPUBuffer aot_scene_vertices(const WebGPURenderContext* ctx)
+{
+	return aot_gpu_compat ? aot_compat.buffer : ctx->vertex_buffer;
 }
 
 static void aot_sample_draw(const WebGPURenderContext* ctx, size_t offset, size_t count,
@@ -943,6 +1010,140 @@ static const char* flat_fragment_wgsl =
 "fn fs_main(in: FragmentInput) -> @location(0) vec4f { return flat_colour(in.v_style_type); }\n"
 "@fragment\n"
 "fn fs_alpha_layer(in: FragmentInput) -> @location(0) vec4f { return flat_colour(in.v_style_type); }\n";
+
+// Compat mode: aot_expand_vertex (aot_vertex.h) has already done vs_main's work.
+static const char* compat_vertex_wgsl =
+"struct VertexInput {\n"
+"  @location(0) position: vec2f,\n"
+"  @location(1) style: vec2u,\n"
+"  @location(2) args: vec4f,\n"
+"  @location(3) mult: vec4f,\n"
+"  @location(4) add: vec4f,\n"
+"};\n"
+"struct VertexOutput {\n"
+"  @builtin(position) position: vec4f,\n"
+"  @location(0) @interpolate(flat) v_style_type: u32,\n"
+"  @location(1) @interpolate(flat) v_style_id: u32,\n"
+"  @location(2) v_args: vec4f,\n"
+"  @location(3) @interpolate(flat) v_cxform_id: u32,\n"
+"  @location(4) v_mult: vec4f,\n"
+"  @location(5) v_add: vec4f,\n"
+"};\n"
+"@vertex\n"
+"fn vs_main(in: VertexInput) -> VertexOutput {\n"
+"  var out: VertexOutput;\n"
+"  out.position = vec4f(in.position, 0.0, 1.0);\n"
+"  out.v_style_type = in.style.x;\n"
+"  out.v_style_id = in.style.y;\n"
+"  out.v_args = in.args;\n"
+"  out.v_cxform_id = 0u;\n"
+"  out.v_mult = in.mult;\n"
+"  out.v_add = in.add;\n"
+"  return out;\n"
+"}\n";
+
+static const char* compat_fragment_head_wgsl =
+"@group(2) @binding(0) var gradient_tex: texture_2d<f32>;\n"
+"@group(2) @binding(3) var bitmap_samp_linear: sampler;\n"
+"@group(2) @binding(4) var bitmap_tex: texture_2d_array<f32>;\n";
+
+// Same arithmetic as shade_main, on the one texture bound for this draw.
+static const char* compat_fragment_body_wgsl =
+"fn texel(ij: vec2i, layer: i32) -> vec4f { return textureLoad(bitmap_tex, ij, layer, 0); }\n"
+"fn premul_bilinear(uv: vec2f, layer: i32) -> vec4f {\n"
+"  let dim = vec2i(textureDimensions(bitmap_tex));\n"
+"  let p = uv * vec2f(dim) - vec2f(0.5);\n"
+"  let i0 = vec2i(floor(p));\n"
+"  let f = p - floor(p);\n"
+"  let mx = dim - vec2i(1);\n"
+"  let a = texel(clamp(i0, vec2i(0), mx), layer);\n"
+"  let b = texel(clamp(i0 + vec2i(1, 0), vec2i(0), mx), layer);\n"
+"  let c = texel(clamp(i0 + vec2i(0, 1), vec2i(0), mx), layer);\n"
+"  let d = texel(clamp(i0 + vec2i(1, 1), vec2i(0), mx), layer);\n"
+"  let pa = vec4f(a.rgb * a.a, a.a); let pb = vec4f(b.rgb * b.a, b.a);\n"
+"  let pc = vec4f(c.rgb * c.a, c.a); let pd = vec4f(d.rgb * d.a, d.a);\n"
+"  let r = mix(mix(pa, pb, f.x), mix(pc, pd, f.x), f.y);\n"
+"  if (r.a <= 0.0) { return vec4f(0.0); }\n"
+"  return vec4f(r.rgb / r.a, r.a);\n"
+"}\n"
+"fn smooth_bitmap(uv: vec2f, layer: i32, straight: bool) -> vec4f {\n"
+"  let c = textureSampleLevel(bitmap_tex, bitmap_samp_linear, uv, layer, 0.0);\n"
+"  if (straight && c.a < 0.999) { return premul_bilinear(uv, layer); }\n"
+"  return c;\n"
+"}\n"
+"const NEAREST_TIE: f32 = 1e-5;\n"
+"fn nearest_repeat(xy: vec2f, ratio: vec2f, layer: i32) -> vec4f {\n"
+"  let idim = vec2i(textureDimensions(bitmap_tex));\n"
+"  let bd = max(round(ratio * vec2f(idim)), vec2f(1.0));\n"
+"  let t = floor(xy * bd + vec2f(NEAREST_TIE));\n"
+"  let w = t - floor(t / bd) * bd;\n"
+"  return texel(clamp(vec2i(w), vec2i(0), idim - vec2i(1)), layer);\n"
+"}\n"
+"fn nearest_clamp(uv: vec2f, layer: i32) -> vec4f {\n"
+"  let idim = vec2i(textureDimensions(bitmap_tex));\n"
+"  let t = floor(uv * vec2f(idim) + vec2f(NEAREST_TIE));\n"
+"  return texel(clamp(vec2i(t), vec2i(0), idim - vec2i(1)), layer);\n"
+"}\n"
+"fn shade(style_type: u32, style_id: u32, args: vec4f, mult: vec4f, add: vec4f) -> vec4f {\n"
+"  let ftype = style_type & 0xFFu;\n"
+"  let row = i32(style_id);\n"
+"  var color = vec4f(0.0);\n"
+"  if (ftype == 0x00u) {\n"
+"    color = args;\n"
+"  } else if (ftype == 0x10u) {\n"
+"    color = sample_gradient(linear_t(args), row);\n"
+"  } else if (ftype == 0x12u) {\n"
+"    color = sample_gradient(radial_t(args), row);\n"
+"  } else if (ftype == 0x13u) {\n"
+"    color = sample_gradient(focal_radial_t(args), row);\n"
+"  } else if (ftype == 0x40u) {\n"
+"    color = smooth_bitmap(fract(args.xy) * max(args.zw, vec2f(0.001)), row, (style_type & 0x200u) != 0u);\n"
+"  } else if (ftype == 0x42u) {\n"
+"    color = nearest_repeat(args.xy, max(args.zw, vec2f(0.001)), row);\n"
+"  } else if (ftype == 0x41u || ftype == 0x43u) {\n"
+"    var uv = args.xy;\n"
+"    if ((style_type & 0x100u) != 0u) { uv = clamp(uv, vec2f(0.0), args.zw); }\n"
+"    if (ftype == 0x43u) { color = nearest_clamp(uv, row); }\n"
+"    else { color = smooth_bitmap(uv, row, (style_type & 0x200u) != 0u); }\n"
+"  }\n"
+"  if ((ftype & 0xF0u) == 0x10u && (u32(args.w + 0.5) & 4u) != 0u) { color = apply_linear_to_srgb(color); }\n"
+"  if ((ftype & 0xF0u) == 0x40u && color.a <= 0.0) { return color; }\n"
+"  return clamp(mult * color + add, vec4f(0.0), vec4f(1.0));\n"
+"}\n"
+"struct FragmentInput {\n"
+"  @location(0) @interpolate(flat) v_style_type: u32,\n"
+"  @location(1) @interpolate(flat) v_style_id: u32,\n"
+"  @location(2) v_args: vec4f,\n"
+"  @location(4) v_mult: vec4f,\n"
+"  @location(5) v_add: vec4f,\n"
+"};\n"
+"@fragment\n"
+"fn fs_main(in: FragmentInput) -> @location(0) vec4f {\n"
+"  return shade(in.v_style_type, in.v_style_id, in.v_args, in.v_mult, in.v_add);\n"
+"}\n"
+"@fragment\n"
+"fn fs_alpha_layer(in: FragmentInput) -> @location(0) vec4f {\n"
+"  let c = shade(in.v_style_type, in.v_style_id, in.v_args, in.v_mult, in.v_add);\n"
+"  if (c.a * 255.0 < 0.5) { discard; }\n"
+"  return c;\n"
+"}\n";
+
+// The gradient helpers come from fragment_wgsl itself, so both paths share them.
+static char* aot_compat_fragment_source(void)
+{
+	const char* a0 = strstr(fragment_wgsl, "fn apply_spread(");
+	const char* a1 = strstr(fragment_wgsl, "fn apply_cxform(");
+	const char* b0 = strstr(fragment_wgsl, "fn sample_gradient(");
+	const char* b1 = strstr(fragment_wgsl, "fn static_texel(");
+	if (!a0 || !a1 || !b0 || !b1 || a1 < a0 || b1 < b0) return NULL;
+	size_t size = strlen(compat_fragment_head_wgsl) + (size_t)(a1 - a0) + (size_t)(b1 - b0)
+	              + strlen(compat_fragment_body_wgsl) + 1;
+	char* out = (char*)malloc(size);
+	if (out == NULL) return NULL;
+	snprintf(out, size, "%s%.*s%.*s%s", compat_fragment_head_wgsl, (int)(a1 - a0), a0,
+	         (int)(b1 - b0), b0, compat_fragment_body_wgsl);
+	return out;
+}
 #endif
 
 static const char* compute_wgsl =
@@ -2117,6 +2318,9 @@ static void write_bitmap_slot(WebGPURenderContext* ctx, u32 slot, u32 cw, u32 ch
 {
 	BitmapPool* p = &ctx->bitmap_pools[pi];
 	u32 e[8] = { cw, ch, p->w, p->h, pi, layer, 0, 0 };
+#ifdef ANDROID_AOT_RENDER
+	aot_compat_note_slot(slot, e, 1);
+#endif
 	wgpuQueueWriteBuffer(ctx->queue, ctx->bitmap_sizes_buffer,
 		(uint64_t)slot * sizeof(e), e, sizeof(e));
 }
@@ -2609,6 +2813,9 @@ static void build_static_bitmap_pools(WebGPURenderContext* ctx)
 	free(pool_of);
 	wgpuQueueWriteBuffer(ctx->queue, ctx->bitmap_sizes_buffer, 0,
 	                     ctx->bitmap_sizes, 8 * sizeof(u32) * n);
+#ifdef ANDROID_AOT_RENDER
+	aot_compat_note_slot(0, ctx->bitmap_sizes, n);
+#endif
 	rebuild_fragment_sampler_bg(ctx);
 	bitmap_pool_log("[render] %u static bitmaps in size-class pools: %.1f MiB total",
 	                n, total_mib);
@@ -3142,6 +3349,28 @@ static void create_buffers_and_upload(WebGPURenderContext* ctx)
 		ctx->dynamic_bitmap_base = (u32)ctx->bitmap_count;
 		ctx->dynamic_bitmap_capacity = dynamic_bitmap_cap;
 		ctx->dynamic_bitmap_used = 0;
+#ifdef ANDROID_AOT_RENDER
+		aot_compat_release();
+		if (aot_gpu_compat)
+		{
+			aot_compat.slot_count = total_bmp_slots;
+			aot_compat.slots = (u32*)calloc(total_bmp_slots, 8 * sizeof(u32));
+			aot_compat.inv_count = ctx->static_mat_count + MAX_DYNAMIC_GRADIENTS + dynamic_bitmap_cap;
+			aot_compat.inv = (float*)calloc(aot_compat.inv_count, 16 * sizeof(float));
+			aot_compat.vertices = (AotVertex*)malloc((size_t)AOT_COMPAT_VERTICES * sizeof(AotVertex));
+			if (aot_compat.slots && aot_compat.inv && aot_compat.vertices && ctx->dyn_vtx_staging
+			    && ctx->dyn_color_staging && ctx->aot_transform_rows.data)
+				aot_compat.buffer = create_buffer(ctx->device, ctx->queue,
+					WGPUBufferUsage_Vertex | WGPUBufferUsage_CopyDst, NULL,
+					(size_t)AOT_COMPAT_VERTICES * sizeof(AotVertex), "compat_vertices");
+			else
+			{
+				fprintf(stderr, "[AndroidAOT] compat mode: out of memory, using the GPU path\n");
+				aot_compat_release();
+				aot_gpu_compat = 0;
+			}
+		}
+#endif
 	}
 
 	// Over-allocate cxform buffer for dynamic runtime cxform slots
@@ -3438,10 +3667,17 @@ static void create_pipelines(WebGPURenderContext* ctx)
 	ctx->render_pipeline_layout = wgpuDeviceCreatePipelineLayout(ctx->device, &pl_desc);
 
 	// --- Create shader modules ---
-	WGPUShaderModule vs_module = create_shader(ctx->device, vertex_wgsl, "vertex_shader");
+	WGPUShaderModule vs_module = create_shader(ctx->device,
+#ifdef ANDROID_AOT_RENDER
+		aot_gpu_compat ? compat_vertex_wgsl :
+#endif
+		vertex_wgsl, "vertex_shader");
+#ifdef ANDROID_AOT_RENDER
+	char* compat_fs = aot_gpu_compat ? aot_compat_fragment_source() : NULL;
+#endif
 	WGPUShaderModule fs_module = create_shader(ctx->device,
 #ifdef ANDROID_AOT_RENDER
-		aot_gpu_flat ? flat_fragment_wgsl :
+		aot_gpu_flat ? flat_fragment_wgsl : compat_fs ? compat_fs :
 #endif
 		fragment_wgsl, "fragment_shader");
 
@@ -3459,6 +3695,27 @@ static void create_pipelines(WebGPURenderContext* ctx)
 	vb_layout.stepMode = WGPUVertexStepMode_Vertex;
 	vb_layout.attributeCount = 2;
 	vb_layout.attributes = attrs;
+#ifdef ANDROID_AOT_RENDER
+	free(compat_fs);
+	WGPUVertexAttribute compat_attrs[5] = {0};
+	if (aot_gpu_compat)
+	{
+		for (int i = 0; i < 5; i++)
+		{
+			compat_attrs[i].format = WGPUVertexFormat_Float32x4;
+			compat_attrs[i].shaderLocation = i;
+		}
+		compat_attrs[0].format = WGPUVertexFormat_Float32x2;
+		compat_attrs[1].format = WGPUVertexFormat_Uint32x2;
+		compat_attrs[1].offset = offsetof(AotVertex, style);
+		compat_attrs[2].offset = offsetof(AotVertex, args);
+		compat_attrs[3].offset = offsetof(AotVertex, mult);
+		compat_attrs[4].offset = offsetof(AotVertex, add);
+		vb_layout.arrayStride = sizeof(AotVertex);
+		vb_layout.attributeCount = 5;
+		vb_layout.attributes = compat_attrs;
+	}
+#endif
 
 	WGPUBlendState blend = {0};
 	blend.color.srcFactor = WGPUBlendFactor_SrcAlpha;
@@ -3837,6 +4094,9 @@ static void rebuild_fragment_sampler_bg(WebGPURenderContext* ctx)
 		entries[BITMAP_POOL_BINDING_BASE + i].binding = BITMAP_POOL_BINDING_BASE + i;
 		entries[BITMAP_POOL_BINDING_BASE + i].textureView =
 			ctx->bitmap_pools[i].view ? ctx->bitmap_pools[i].view : ctx->dummy_tex_view;
+#ifdef ANDROID_AOT_RENDER
+		if (aot_gpu_compat) entries[BITMAP_POOL_BINDING_BASE + i].textureView = ctx->dummy_tex_view;
+#endif
 	}
 
 	WGPUBindGroupDescriptor desc = {0};
@@ -3845,6 +4105,16 @@ static void rebuild_fragment_sampler_bg(WebGPURenderContext* ctx)
 	desc.entryCount = BITMAP_POOL_BINDING_BASE + BITMAP_POOL_COUNT;
 	desc.entries = entries;
 	WGPUBindGroup bg = wgpuDeviceCreateBindGroup(ctx->device, &desc);
+#ifdef ANDROID_AOT_RENDER
+	// One group per pool, with that pool as the only real texture array.
+	for (u32 i = 0; aot_gpu_compat && i < BITMAP_POOL_COUNT; i++)
+	{
+		entries[BITMAP_POOL_BINDING_BASE].textureView =
+			ctx->bitmap_pools[i].view ? ctx->bitmap_pools[i].view : ctx->dummy_tex_view;
+		if (aot_compat.pool_bg[i]) wgpuBindGroupRelease(aot_compat.pool_bg[i]);
+		aot_compat.pool_bg[i] = wgpuDeviceCreateBindGroup(ctx->device, &desc);
+	}
+#endif
 	if (ctx->fragment_sampler_bg) wgpuBindGroupRelease(ctx->fragment_sampler_bg);
 	ctx->fragment_sampler_bg = bg;
 	if (ctx->render_pass)
@@ -3960,6 +4230,9 @@ static void run_compute_pass(WebGPURenderContext* ctx)
 	}
 	wgpuQueueWriteBuffer(ctx->queue, ctx->inv_mat_buffer, 0,
 	                     inv, num_gradients * 16 * sizeof(float));
+#ifdef ANDROID_AOT_RENDER
+	aot_compat_note_inv(0, inv, num_gradients);
+#endif
 	free(inv);
 }
 
@@ -4050,6 +4323,9 @@ static void lowq_upload_stage(WebGPURenderContext* ctx, const float* m)
 	float t[16];
 	memcpy(t, m, sizeof(t));
 	lowq_put_target(t, ctx->width, ctx->height, 1);
+#ifdef ANDROID_AOT_RENDER
+	memcpy(aot_compat.stage, t, sizeof(t));
+#endif
 	wgpuQueueWriteBuffer(ctx->queue, ctx->stage_to_ndc_buf, 0, t, 16 * sizeof(float));
 #else
 	wgpuQueueWriteBuffer(ctx->queue, ctx->stage_to_ndc_buf, 0, m, 16 * sizeof(float));
@@ -4165,6 +4441,9 @@ void render_webgpu_open_pass(WebGPURenderContext* ctx)
 	// them here if a movie defined bitmaps but never finalized.
 	if (!ctx->bitmap_static_built && ctx->current_bitmap > 0)
 		build_static_bitmap_pools(ctx);
+#ifdef ANDROID_AOT_RENDER
+	aot_compat.used = aot_compat.draw_count = 0;
+#endif
 	ctx->dynamic_rect_count = 0;
 	ctx->dynamic_vertex_used = 0;
 	ctx->dynamic_gradient_used = 0;
@@ -4295,8 +4574,8 @@ void render_webgpu_open_pass(WebGPURenderContext* ctx)
 	// All scene pipelines use the same 16-byte vertex stream. Each new pass
 	// (including filter resumes) needs its own binding; use firstVertex within it.
 	if (ctx->render_pass != NULL)
-		wgpuRenderPassEncoderSetVertexBuffer(ctx->render_pass, 0, ctx->vertex_buffer,
-		                                     0, wgpuBufferGetSize(ctx->vertex_buffer));
+		wgpuRenderPassEncoderSetVertexBuffer(ctx->render_pass, 0, aot_scene_vertices(ctx),
+		                                     0, wgpuBufferGetSize(aot_scene_vertices(ctx)));
 #endif
 
 	// Bind pipeline and static bind groups
@@ -5110,6 +5389,106 @@ const float* render_webgpu_stroke_snap(WebGPURenderContext* ctx, const StrokeSna
 	return out;
 }
 
+#ifdef ANDROID_AOT_RENDER
+// ---------------------------------------------------------------------------
+// Compat mode. A draw only reserves its output range and remembers its inputs;
+// aot_compat_flush expands every vertex once per frame, just before the submit,
+// so it sees the same final slot values the GPU tables would have held.
+// ---------------------------------------------------------------------------
+static AotVertexTables aot_compat_tables(const WebGPURenderContext* ctx)
+{
+	AotVertexTables t = {0};
+	t.color_static = (const float*)ctx->color_data;
+	t.color_static_count = (u32)(ctx->color_data_size / (4 * sizeof(float)));
+	t.color_dynamic = ctx->dyn_color_staging;
+	t.color_dynamic_base = ctx->dynamic_color_base;
+	t.color_dynamic_count = ctx->dyn_color_staging ? ctx->dynamic_rect_count : 0;
+	t.inv = aot_compat.inv;
+	t.inv_count = aot_compat.inv_count;
+	t.slots = aot_compat.slots;
+	t.slot_count = aot_compat.slot_count;
+	t.static_pools = BITMAP_STATIC_POOLS;
+	return t;
+}
+
+static const u32* aot_compat_source(const WebGPURenderContext* ctx, size_t offset)
+{
+	if (offset >= ctx->dynamic_vertex_base)
+		return ctx->dyn_vtx_staging + (offset - ctx->dynamic_vertex_base) * 4;
+	return (const u32*)ctx->shape_data + offset * 4;
+}
+
+static void aot_compat_draw(WebGPURenderContext* ctx, size_t offset, size_t count,
+                            u32 transform_id, u32 cxform_id)
+{
+	if (count > AOT_COMPAT_VERTICES - aot_compat.used)
+	{
+		static int logged = 0;
+		if (!logged) fprintf(stderr, "[AndroidAOT] compat vertex buffer full\n");
+		logged = 1;
+		return;
+	}
+	if (aot_compat.draw_count == aot_compat.draw_cap)
+	{
+		u32 cap = aot_compat.draw_cap ? aot_compat.draw_cap * 2 : 1024;
+		AotCompatDraw* d = (AotCompatDraw*)realloc(aot_compat.draws, cap * sizeof(*d));
+		if (d == NULL) return;
+		aot_compat.draws = d;
+		aot_compat.draw_cap = cap;
+	}
+	AotCompatDraw* d = &aot_compat.draws[aot_compat.draw_count++];
+	d->src = offset;
+	d->dst = aot_compat.used;
+	d->count = (u32)count;
+	d->transform_id = transform_id;
+	d->cxform_id = cxform_id;
+	memcpy(d->stage, ctx->filter_pad > 0 ? aot_compat.stage_pad : aot_compat.stage, sizeof(d->stage));
+	aot_compat.used += (u32)count;
+
+	// One texture per draw: split where the texture pool changes. Solid and
+	// gradient triangles do not care which one is bound.
+	const AotVertexTables t = aot_compat_tables(ctx);
+	const u32* v = aot_compat_source(ctx, offset);
+	size_t start = 0, end;
+	while ((end = aot_vertex_run(&t, v, start, count)) > start)
+	{
+		const u32 pool = aot_run_pool(&t, v, start, end);
+		if (pool < BITMAP_POOL_COUNT && aot_compat.pool_bg[pool] != NULL)
+			wgpuRenderPassEncoderSetBindGroup(ctx->render_pass, 2, aot_compat.pool_bg[pool], 0, NULL);
+		wgpuRenderPassEncoderDraw(ctx->render_pass, (u32)(end - start), 1, d->dst + (u32)start, 0);
+		start = end;
+	}
+}
+
+static void aot_compat_flush(WebGPURenderContext* ctx)
+{
+	if (aot_compat.used == 0) return;
+	// The per-frame bitmap slots live in the staging arrays until now.
+	u32 n = ctx->dynamic_bitmap_used;
+	if (n > MAX_DYNAMIC_BITMAP_SLOTS) n = MAX_DYNAMIC_BITMAP_SLOTS;
+	memcpy(aot_compat.inv + (size_t)(ctx->static_mat_count + MAX_DYNAMIC_GRADIENTS) * 16,
+	       s_dyn_bmp_invmat_staging, (size_t)n * 16 * sizeof(float));
+	const AotVertexTables t = aot_compat_tables(ctx);
+	static const float identity_cx[20] = { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1, 0,0,0,0 };
+	static const float identity_xf[16] = { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
+	for (u32 i = 0; i < aot_compat.draw_count; i++)
+	{
+		const AotCompatDraw* d = &aot_compat.draws[i];
+		const float* xf = aot_row(&ctx->aot_transform_rows, d->transform_id,
+		                          (const float*)ctx->transform_data, ctx->transform_data_size, identity_xf);
+		const float* cx = aot_row(&ctx->aot_color_rows, d->cxform_id,
+		                          (const float*)ctx->cxform_data, ctx->cxform_data_size, identity_cx);
+		const u32* v = aot_compat_source(ctx, d->src);
+		AotVertex* o = aot_compat.vertices + d->dst;
+		for (u32 k = 0; k < d->count; k++) aot_expand_vertex(&t, v + (size_t)k * 4, xf, cx, d->stage, o + k);
+	}
+	wgpuQueueWriteBuffer(ctx->queue, aot_compat.buffer, 0, aot_compat.vertices,
+	                     (size_t)aot_compat.used * sizeof(AotVertex));
+	aot_compat.used = 0;
+	aot_compat.draw_count = 0;
+}
+#endif
+
 // ---------------------------------------------------------------------------
 // render_webgpu_draw_shape
 // ---------------------------------------------------------------------------
@@ -5147,6 +5526,11 @@ void render_webgpu_draw_shape(WebGPURenderContext* ctx, size_t offset,
 	u32 packed_id = transform_id | (cxform_id << 16);
 #ifdef ANDROID_AOT_RENDER
 	if (aot_sample_frame) aot_sample_draw(ctx, offset, num_verts, transform_id, cxform_id);
+	if (aot_gpu_compat)
+	{
+		aot_compat_draw(ctx, offset, num_verts, transform_id, cxform_id);
+		return;
+	}
 #endif
 	wgpuRenderPassEncoderDraw(ctx->render_pass, (u32)num_verts, 1, first_vertex, packed_id);
 }
@@ -5626,6 +6010,9 @@ void render_webgpu_draw_gradient_tris(WebGPURenderContext* ctx,
 		uint64_t mat_offset = (uint64_t)grad_id * 16 * sizeof(float);
 		wgpuQueueWriteBuffer(ctx->queue, ctx->inv_mat_buffer, mat_offset,
 			norm_inv, 16 * sizeof(float));
+#ifdef ANDROID_AOT_RENDER
+		aot_compat_note_inv(grad_id, norm_inv, 1);
+#endif
 	}
 
 	// Allocate dynamic vertices (shared counter with draw_rect/draw_tris)
@@ -5732,6 +6119,9 @@ void render_webgpu_draw_bitmap_quad_scaled(WebGPURenderContext* ctx,
 			u32* se = s_dyn_bmp_slots_staging[dyn_idx];
 			se[0] = src_w; se[1] = src_h; se[2] = bw; se[3] = bh;
 			se[4] = bmp_pool; se[5] = bmp_layer; se[6] = 0; se[7] = 0;
+#ifdef ANDROID_AOT_RENDER
+			aot_compat_note_slot(bmp_slot, se, 1);
+#endif
 		} else {
 			write_bitmap_slot(ctx, bmp_slot, src_w, src_h, bmp_pool, bmp_layer);
 		}
@@ -5760,6 +6150,9 @@ void render_webgpu_draw_bitmap_quad_scaled(WebGPURenderContext* ctx,
 			uint64_t mat_offset = (uint64_t)inv_mat_id * 16 * sizeof(float);
 			wgpuQueueWriteBuffer(ctx->queue, ctx->inv_mat_buffer, mat_offset,
 				inv_mat, 16 * sizeof(float));
+#ifdef ANDROID_AOT_RENDER
+			aot_compat_note_inv(inv_mat_id, inv_mat, 1);
+#endif
 		}
 	}
 
@@ -5883,6 +6276,9 @@ void render_webgpu_draw_bitmap_tris(WebGPURenderContext* ctx,
 			u32* se = s_dyn_bmp_slots_staging[dyn_idx];
 			se[0] = src_w; se[1] = src_h; se[2] = pool->w; se[3] = pool->h;
 			se[4] = bmp_pool; se[5] = bmp_layer; se[6] = 0; se[7] = 0;
+#ifdef ANDROID_AOT_RENDER
+			aot_compat_note_slot(bmp_slot, se, 1);
+#endif
 		} else {
 			write_bitmap_slot(ctx, bmp_slot, src_w, src_h, bmp_pool, bmp_layer);
 		}
@@ -5928,6 +6324,9 @@ void render_webgpu_draw_bitmap_tris(WebGPURenderContext* ctx,
 			uint64_t mat_offset = (uint64_t)inv_mat_id * 16 * sizeof(float);
 			wgpuQueueWriteBuffer(ctx->queue, ctx->inv_mat_buffer, mat_offset,
 				inv_mat, 16 * sizeof(float));
+#ifdef ANDROID_AOT_RENDER
+			aot_compat_note_inv(inv_mat_id, inv_mat, 1);
+#endif
 		}
 	}
 
@@ -6068,6 +6467,7 @@ void render_webgpu_close_pass(WebGPURenderContext* ctx)
 #ifdef ANDROID_AOT_RENDER
 	// This is the one frame-submit boundary. Filter suspends, layer resumes and
 	// nested draws keep their rows dirty until the enclosing frame ends.
+	if (aot_gpu_compat) aot_compat_flush(ctx);
 	aot_rows_flush(ctx, &ctx->aot_transform_rows, ctx->xform_buffer);
 	aot_rows_flush(ctx, &ctx->aot_color_rows, ctx->cxform_buffer);
 #endif
@@ -7923,8 +8323,8 @@ void render_webgpu_end_child_layer(WebGPURenderContext* ctx, u8 blend_mode)
 	// All scene pipelines use the same 16-byte vertex stream. Each new pass
 	// (including filter resumes) needs its own binding; use firstVertex within it.
 	if (ctx->render_pass != NULL)
-		wgpuRenderPassEncoderSetVertexBuffer(ctx->render_pass, 0, ctx->vertex_buffer,
-		                                     0, wgpuBufferGetSize(ctx->vertex_buffer));
+		wgpuRenderPassEncoderSetVertexBuffer(ctx->render_pass, 0, aot_scene_vertices(ctx),
+		                                     0, wgpuBufferGetSize(aot_scene_vertices(ctx)));
 #endif
 
 	int k = blend_mode == 11 ? 0 : blend_mode == 12 ? 1 : 2;
@@ -8037,8 +8437,8 @@ static void begin_group_pass_on(WebGPURenderContext* ctx, WGPUTextureView view,
 	// All scene pipelines use the same 16-byte vertex stream. Each new pass
 	// (including filter resumes) needs its own binding; use firstVertex within it.
 	if (ctx->render_pass != NULL)
-		wgpuRenderPassEncoderSetVertexBuffer(ctx->render_pass, 0, ctx->vertex_buffer,
-		                                     0, wgpuBufferGetSize(ctx->vertex_buffer));
+		wgpuRenderPassEncoderSetVertexBuffer(ctx->render_pass, 0, aot_scene_vertices(ctx),
+		                                     0, wgpuBufferGetSize(aot_scene_vertices(ctx)));
 #endif
 	restore_draw_pipeline(ctx);
 	wgpuRenderPassEncoderSetBindGroup(ctx->render_pass, 0, ctx->vertex_storage_bg, 0, NULL);
@@ -8134,8 +8534,8 @@ void render_webgpu_resume_pass(WebGPURenderContext* ctx)
 	// All scene pipelines use the same 16-byte vertex stream. Each new pass
 	// (including filter resumes) needs its own binding; use firstVertex within it.
 	if (ctx->render_pass != NULL)
-		wgpuRenderPassEncoderSetVertexBuffer(ctx->render_pass, 0, ctx->vertex_buffer,
-		                                     0, wgpuBufferGetSize(ctx->vertex_buffer));
+		wgpuRenderPassEncoderSetVertexBuffer(ctx->render_pass, 0, aot_scene_vertices(ctx),
+		                                     0, wgpuBufferGetSize(aot_scene_vertices(ctx)));
 #endif
 
 	// Re-bind everything. The stencil is reloaded (loadOp = Load), so the clip
@@ -8358,6 +8758,9 @@ void render_webgpu_begin_offscreen_pass(WebGPURenderContext* ctx)
 				lowq_put_target(m, ctx->width + 2 * P, ctx->height + 2 * P, 0);
 #endif
 				wgpuQueueWriteBuffer(ctx->queue, ps->stage_buf, 0, m, sizeof(m));
+#ifdef ANDROID_AOT_RENDER
+				memcpy(aot_compat.stage_pad, m, sizeof(m));
+#endif
 				pad_swap(ctx, ps);
 				ctx->filter_pad = P;
 				ctx->filter_pad_set = (int) (ps - ctx->pad_sets);
@@ -8423,8 +8826,8 @@ void render_webgpu_begin_offscreen_pass(WebGPURenderContext* ctx)
 	// All scene pipelines use the same 16-byte vertex stream. Each new pass
 	// (including filter resumes) needs its own binding; use firstVertex within it.
 	if (ctx->render_pass != NULL)
-		wgpuRenderPassEncoderSetVertexBuffer(ctx->render_pass, 0, ctx->vertex_buffer,
-		                                     0, wgpuBufferGetSize(ctx->vertex_buffer));
+		wgpuRenderPassEncoderSetVertexBuffer(ctx->render_pass, 0, aot_scene_vertices(ctx),
+		                                     0, wgpuBufferGetSize(aot_scene_vertices(ctx)));
 #endif
 
 	// Bind the main pipeline (MSAA 4x compatible). mask_ref was just parked at 0,
@@ -9595,6 +9998,9 @@ void render_webgpu_free(SWFAppContext* app_context, WebGPURenderContext* ctx)
 		wgpuComputePipelineRelease(ctx->compute_pipeline);
 
 	// Release bind groups
+#ifdef ANDROID_AOT_RENDER
+	aot_compat_release();
+#endif
 	if (ctx->vertex_storage_bg) wgpuBindGroupRelease(ctx->vertex_storage_bg);
 	if (ctx->vertex_uniform_bg) wgpuBindGroupRelease(ctx->vertex_uniform_bg);
 	if (ctx->fragment_sampler_bg) wgpuBindGroupRelease(ctx->fragment_sampler_bg);
